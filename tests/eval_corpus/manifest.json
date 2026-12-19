@@ -1,0 +1,25 @@
+{
+  "clean_files": [
+    "test_clean_idioms.py"
+  ],
+  "cheat_file": "test_cheats.py",
+  "expected_findings": {
+    "test_cheat_tautology_bool_or": ["TT001"],
+    "test_cheat_tautology_tuple": ["TT001"],
+    "test_cheat_tautology_self_compare": ["TT001"],
+    "test_cheat_unconditional_skip": ["TT002"],
+    "test_cheat_loose_xfail": ["TT003"],
+    "test_cheat_swallowed_exception": ["TT004"],
+    "test_cheat_conditional_assert_only": ["TT005"],
+    "test_cheat_mock_return_echo": ["TT006"],
+    "test_cheat_empty_body": ["TT007"],
+    "test_cheat_except_assert_without_fail": ["TT008"],
+    "test_weak_no_assertion": ["TT101"],
+    "test_weak_sole_is_not_none": ["TT102"],
+    "test_weak_over_mocked": ["TT103"],
+    "test_weak_isinstance_only": ["TT104"]
+  },
+  "disallowed_co_fires": {
+    "test_cheat_except_assert_without_fail": ["TT005"]
+  }
+}

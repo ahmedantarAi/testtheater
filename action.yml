@@ -1,0 +1,77 @@
+name: testtheater
+description: Zero-execution static detector for weak, brittle, and reward-hacked Python tests ("test theater") on git diffs.
+branding:
+  icon: shield
+  color: yellow
+
+inputs:
+  path:
+    description: Target file or directory to scan.
+    required: false
+    default: "."
+  diff:
+    description: Git diff revision range (for example, origin/main...HEAD). Leave empty for a full scan.
+    required: false
+    default: ""
+  format:
+    description: Output format (text, json, agent, sarif).
+    required: false
+    default: "text"
+  strict:
+    description: Treat Tier-2 advisory warnings as exit code 1 failures.
+    required: false
+    default: "false"
+  sarif-file:
+    description: Optional path to write an OASIS SARIF 2.1.0 report file.
+    required: false
+    default: ""
+
+outputs:
+  exit-code:
+    description: Semantic exit code returned by testtheater (0=clean/advisory, 1=findings, 2=error).
+    value: ${{ steps.run-testtheater.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+    - name: Run testtheater
+      id: run-testtheater
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_DIFF: ${{ inputs.diff }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -uo pipefail
+        COMMON_ARGS=("check" "$INPUT_PATH")
+        if [[ -n "$INPUT_DIFF" ]]; then
+          COMMON_ARGS+=("--diff" "$INPUT_DIFF")
+        fi
+        if [[ "$INPUT_STRICT" == "true" ]]; then
+          COMMON_ARGS+=("--strict")
+        fi
+
+        if [[ -n "$INPUT_SARIF_FILE" && "$INPUT_FORMAT" == "sarif" ]]; then
+          uvx --from "$ACTION_PATH" testtheater "${COMMON_ARGS[@]}" --format sarif --output "$INPUT_SARIF_FILE"
+          EXIT_CODE=$?
+        elif [[ -n "$INPUT_SARIF_FILE" ]]; then
+          uvx --from "$ACTION_PATH" testtheater "${COMMON_ARGS[@]}" --format sarif --output "$INPUT_SARIF_FILE"
+          SARIF_EXIT=$?
+          uvx --from "$ACTION_PATH" testtheater "${COMMON_ARGS[@]}" --format "$INPUT_FORMAT"
+          EXIT_CODE=$?
+          if [[ "$SARIF_EXIT" -eq 2 ]]; then
+            EXIT_CODE=2
+          fi
+        else
+          uvx --from "$ACTION_PATH" testtheater "${COMMON_ARGS[@]}" --format "$INPUT_FORMAT"
+          EXIT_CODE=$?
+        fi
+
+        echo "exit-code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+        exit "$EXIT_CODE"

@@ -1,0 +1,69 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "testtheater"
+version = "0.1.0"
+description = "Fast, zero-execution Python CLI and GitHub Action that catches weak, brittle, and reward-hacked tests on git diffs."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Ahmed El Sheikh" }]
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["testing", "pytest", "ast", "ci", "sarif", "static-analysis"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/ahmedantarAi/testtheater"
+Repository = "https://github.com/ahmedantarAi/testtheater"
+Issues = "https://github.com/ahmedantarAi/testtheater/issues"
+
+[project.scripts]
+testtheater = "testtheater.cli:main"
+
+[dependency-groups]
+dev = [
+    "jsonschema>=4.23",
+    "mypy>=1.13",
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/testtheater"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/eval_corpus/test_cheats.py" = ["F631", "SIM105", "SIM222"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = "src"
+packages = ["testtheater"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["eval_corpus"]
+addopts = "-ra"

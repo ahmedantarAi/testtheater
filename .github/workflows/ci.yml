@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install dependencies
+        run: uv sync --python "${{ matrix.python-version }}" --frozen
+
+      - name: Lint (ruff)
+        run: uv run --no-sync ruff check .
+
+      - name: Type check (mypy --strict)
+        run: uv run --no-sync mypy --strict src/testtheater
+
+      - name: Test suite (pytest)
+        run: uv run --no-sync pytest -q
+
+      - name: Build universal wheel
+        run: uv build
+
+      - name: Smoke test wheel in clean venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHL_COUNT=$(find dist -maxdepth 1 -name 'testtheater-*-py3-none-any.whl' | wc -l | tr -d ' ')
+          test "$WHL_COUNT" -eq 1
+          WHL_PATH=$(find dist -maxdepth 1 -name 'testtheater-*-py3-none-any.whl' | head -n 1)
+          VENV_DIR="${RUNNER_TEMP}/tt-smoke-venv"
+          rm -rf "$VENV_DIR"
+          uv venv --python "${{ matrix.python-version }}" "$VENV_DIR"
+          if [[ -x "${VENV_DIR}/Scripts/python.exe" ]]; then
+            VENV_PY="${VENV_DIR}/Scripts/python.exe"
+            VENV_BIN="${VENV_DIR}/Scripts/testtheater.exe"
+          else
+            VENV_PY="${VENV_DIR}/bin/python"
+            VENV_BIN="${VENV_DIR}/bin/testtheater"
+          fi
+          uv pip install --python "$VENV_PY" "$WHL_PATH"
+          "$VENV_BIN" --version
+          "$VENV_BIN" check tests/eval_corpus/test_clean_idioms.py --format json
