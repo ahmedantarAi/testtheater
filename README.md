@@ -113,7 +113,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: ahmedantarAi/testtheater@5af3e196b0718c95ea018307efb94462dc5db011 # v0.1.0
+      - uses: ahmedantarAi/testtheater@a7369f46d99f25e2309bf060284d326b9d32a8ee # v0.1.1
         with:
           diff: origin/${{ github.base_ref }}...HEAD
           format: text
