@@ -138,6 +138,7 @@ def test_fuzz_fingerprint_whitespace_comment_and_crlf_invariance(
 @given(line=st.text(max_size=120))
 @example(line='"""unclosed multiline')
 @example(line="    def bad(:\ud800")
+@example(line="\r\x80")
 @example(line="'unterminated")
 def test_fuzz_fingerprint_never_crashes_on_malformed_tokens(line: str) -> None:
     normalized = normalize_line_for_hash(line)

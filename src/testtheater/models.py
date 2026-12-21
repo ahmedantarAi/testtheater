@@ -269,7 +269,7 @@ def normalize_line_for_hash(line: str) -> str:
                 continue
             tokens.append(tok.string)
         return "".join(tokens)
-    except (tokenize.TokenError, IndentationError, UnicodeEncodeError):
+    except (tokenize.TokenError, IndentationError, UnicodeError):
         return "".join(stripped_eol.split())
 
 
