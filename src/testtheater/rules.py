@@ -248,7 +248,7 @@ def _extract_comment_tokens(source: str) -> list[tuple[int, str]]:
         for tok in tokenize.generate_tokens(io.StringIO(source).readline):
             if tok.type == tokenize.COMMENT:
                 comments.append((tok.start[0], tok.string))
-    except (tokenize.TokenError, IndentationError):
+    except (tokenize.TokenError, IndentationError, UnicodeEncodeError):
         for lineno, line in enumerate(source.splitlines(), start=1):
             hash_pos = line.find("#")
             if hash_pos != -1:
