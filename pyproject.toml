@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "testtheater"
-version = "0.1.0"
+version = "0.1.1"
 description = "Fast, zero-execution Python CLI and GitHub Action that catches weak, brittle, and reward-hacked tests on git diffs."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -37,6 +37,7 @@ testtheater = "testtheater.cli:main"
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.100",
     "jsonschema>=4.23",
     "mypy>=1.13",
     "pytest>=8.0",
@@ -65,5 +66,8 @@ packages = ["testtheater"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-norecursedirs = ["eval_corpus"]
+norecursedirs = [".*", "build", "dist", "*.egg", "eval_corpus"]
 addopts = "-ra"
+
+[tool.testtheater]
+exclude = ["tests/eval_corpus/test_cheats.py"]

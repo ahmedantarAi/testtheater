@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
@@ -92,7 +93,7 @@ def test_strict_xfail_allowed() -> None:
     assert 1 == 2
 
 
-@pytest.mark.skipif(True, reason="platform specific")
+@pytest.mark.skipif(sys.platform == "win32", reason="platform specific")
 def test_skipif_allowed() -> None:
     assert len("ok") == 2
 

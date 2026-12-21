@@ -71,6 +71,15 @@ Before starting Phase 2 work:
 | `TT103` | `over-mocked-test` | `>4` `patch`/`Mock` setups with only a single weak assertion. |
 | `TT104` | `weak-type-only-assert` | Test asserting only `isinstance(x, ...)` with no value check. |
 
+### Known Static-AST Limitations (v0.1.x)
+
+Because v0.1.x performs zero-execution single-file AST analysis without interprocedural dataflow or runtime evaluation:
+- **Runtime aliasing / value propagation:** `val = True; assert val` or `cond = get_always_true(); assert cond` is not flagged by `TT001` (bare variable truthiness is exempted to avoid false positives on real assertions like `assert result`).
+- **Runtime-empty iterables:** `items = load_items(); for item in items: assert item > 0` cannot prove `items` is non-empty at runtime; only literal empty iterables (`[]`, `()`, `set()`, `{}`, `range(0)`) are flagged by `TT005`.
+- **Interprocedural helper assertions:** tests that delegate all assertions to an imported/local helper function (e.g., `common_object_test(app)`) may emit Tier-2 `TT101`/`TT104` advisories.
+- **Exception-capture hook pattern:** broad `try: client.get(...) except Exception: pass` followed by a post-`try` assertion on a hook-captured exception intentionally remains flagged by `TT004`; suppress with `# testtheater: ignore[TT004] -- <reason>`.
+- **Aliased or dynamic `mock` / `skip` helpers:** custom wrapper factories returning mocks or conditionally bound aliases outside top-level imports are not tracked across modules.
+
 ---
 
 ## 4. Configuration (`pyproject.toml`)

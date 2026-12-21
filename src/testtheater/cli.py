@@ -15,6 +15,7 @@ from testtheater.diff import DiffError, find_repo_root, get_changed_lines
 from testtheater.models import Finding
 from testtheater.reporters import (
     DEFAULT_AGENT_LIMIT,
+    MAX_SARIF_RESULTS,
     ReporterError,
     parse_agent_fields,
     render_agent,
@@ -78,8 +79,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     check_parser.add_argument(
         "--strict",
-        action="store_true",
-        help="Exit 1 on Tier-2 advisory warnings in addition to Tier-1 hard-fail findings.",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Exit 1 on Tier-2 advisory warnings (use --no-strict to override pyproject.toml).",
+    )
+    check_parser.add_argument(
+        "--ignore",
+        action="append",
+        default=[],
+        help="Rule ID(s) to ignore (comma-separated or repeatable, e.g. --ignore TT101).",
+    )
+    check_parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        help="Glob pattern(s) to exclude from scanning (repeatable).",
     )
     check_parser.add_argument(
         "--baseline",
@@ -205,7 +219,18 @@ def _run_check(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
             stderr.write(f"error: {exc}\n")
             return EXIT_ERROR
 
-    scan_result = scan_paths(target, root_dir, config, diff_changes=diff_changes)
+    cli_ignores: list[str] = []
+    for raw_ignore in args.ignore:
+        cli_ignores.extend(part.strip() for part in raw_ignore.split(",") if part.strip())
+
+    scan_result = scan_paths(
+        target,
+        root_dir,
+        config,
+        diff_changes=diff_changes,
+        ignore_rules=cli_ignores,
+        extra_excludes=args.exclude,
+    )
     for warning in scan_result.warnings:
         stderr.write(warning + "\n")
 
@@ -225,6 +250,12 @@ def _run_check(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
                 cursor=args.cursor,
             )
         elif args.output_format == "sarif":
+            if len(findings) > MAX_SARIF_RESULTS:
+                stderr.write(
+                    f"warning: SARIF output capped at {MAX_SARIF_RESULTS} results "
+                    f"(total findings: {len(findings)}; "
+                    f"{len(findings) - MAX_SARIF_RESULTS} omitted).\n"
+                )
             rendered = render_sarif(findings)
         else:
             stderr.write(f"error: unsupported format: {args.output_format}\n")
@@ -234,7 +265,7 @@ def _run_check(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
         stderr.write(f"error: {exc}\n")
         return EXIT_ERROR
 
-    effective_strict = bool(args.strict or config.strict)
+    effective_strict = config.strict if args.strict is None else bool(args.strict)
     has_hard_fail = any(f.tier == "hard-fail" for f in findings)
     has_advisory = any(f.tier == "advisory" for f in findings)
     if has_hard_fail or (effective_strict and has_advisory):

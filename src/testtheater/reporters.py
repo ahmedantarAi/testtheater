@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from typing import Any
+from urllib.parse import quote
 
 from testtheater import SCHEMA_VERSION, __version__
 from testtheater.models import (
@@ -35,6 +37,18 @@ class ReporterError(ValueError):
 
 def _sarif_level(tier: str) -> str:
     return "error" if tier == "hard-fail" else "warning"
+
+
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
+
+
+def _to_sarif_uri(file_path: str) -> str:
+    posix = file_path.replace("\\", "/")
+    if _WINDOWS_DRIVE_RE.match(posix):
+        return "file:///" + quote(posix, safe="/:-._~")
+    if posix.startswith("/"):
+        return "file://" + quote(posix, safe="/-._~")
+    return quote(posix, safe="/-._~")
 
 
 def render_text(findings: Sequence[Finding]) -> str:
@@ -114,6 +128,10 @@ def render_agent(
 
     ordered = sort_findings(findings)
     total = len(ordered)
+    if cursor > 0 and cursor >= total:
+        raise ReporterError(
+            f"--cursor {cursor} is out of bounds for {total} total finding(s)."
+        )
     window = ordered[cursor : cursor + limit]
     returned = len(window)
     next_offset = cursor + returned
@@ -144,8 +162,11 @@ def render_sarif(findings: Sequence[Finding]) -> str:
     total = len(ordered)
     capped = ordered[:MAX_SARIF_RESULTS]
 
+    sorted_rule_ids = sorted(RULES)
+    rule_index_by_id = {rule_id: idx for idx, rule_id in enumerate(sorted_rule_ids)}
+
     rules_list: list[dict[str, Any]] = []
-    for rule_id in sorted(RULES):
+    for rule_id in sorted_rule_ids:
         spec = RULES[rule_id]
         rules_list.append(
             {
@@ -165,10 +186,13 @@ def render_sarif(findings: Sequence[Finding]) -> str:
         safe_snippet = sanitize_snippet(f.untrusted_snippet)
         safe_message = sanitize_text(f.message)
         safe_func = sanitize_text(f.function_name)
-        uri = f.file_path.replace("\\", "/")
+        uri = _to_sarif_uri(f.file_path)
+        start_line = max(1, f.start_line)
+        end_line = max(start_line, f.end_line)
         results.append(
             {
                 "ruleId": f.rule_id,
+                "ruleIndex": rule_index_by_id[f.rule_id],
                 "level": _sarif_level(f.tier),
                 "message": {"text": safe_message},
                 "locations": [
@@ -176,8 +200,8 @@ def render_sarif(findings: Sequence[Finding]) -> str:
                         "physicalLocation": {
                             "artifactLocation": {"uri": uri},
                             "region": {
-                                "startLine": f.start_line,
-                                "endLine": f.end_line,
+                                "startLine": start_line,
+                                "endLine": end_line,
                                 "snippet": {"text": safe_snippet},
                             },
                         }

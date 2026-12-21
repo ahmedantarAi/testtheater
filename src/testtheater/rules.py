@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import io
+import os
 import re
 import tokenize
 import tomllib
@@ -25,6 +26,8 @@ _SUPPRESSION_FULL_RE = re.compile(
     r"#\s*testtheater:\s*ignore\[([A-Za-z0-9_,\s]+)\]\s*--\s*(.+?)\s*$"
 )
 _SUPPRESSION_ANY_RE = re.compile(r"#\s*testtheater:\s*ignore(?:\[([^\]]*)\])?(.*)$")
+_ALLOWED_CONFIG_KEYS = frozenset({"include", "exclude", "strict", "ignore", "baseline"})
+_MAX_FOLD_DEPTH = 200
 
 _SKIP_DIRS = frozenset(
     {
@@ -200,6 +203,14 @@ def load_config(start_path: Path, stop_root: Path | None = None) -> TestTheaterC
     if not isinstance(section, dict):
         raise ConfigError("[tool.testtheater] must be a table.")
 
+    unknown_keys = sorted(set(section.keys()) - _ALLOWED_CONFIG_KEYS)
+    if unknown_keys:
+        allowed = ", ".join(sorted(_ALLOWED_CONFIG_KEYS))
+        raise ConfigError(
+            f"Unknown key(s) in [tool.testtheater]: {', '.join(unknown_keys)}. "
+            f"Allowed keys: {allowed}."
+        )
+
     include = _as_str_tuple(section["include"], "include") if "include" in section else None
     exclude = _as_str_tuple(section["exclude"], "exclude") if "exclude" in section else ()
 
@@ -259,9 +270,17 @@ def parse_suppressions(
             rule_ids = {
                 rid.strip().upper() for rid in full_match.group(1).split(",") if rid.strip()
             }
-            reason = full_match.group(2).strip()
+            reason = sanitize_text(full_match.group(2)).strip()
             if rule_ids and reason:
-                suppressions.setdefault(lineno, set()).update(rule_ids)
+                valid_ids = {rid for rid in rule_ids if rid in RULES}
+                unknown_ids = sorted(rule_ids - valid_ids)
+                if unknown_ids:
+                    warnings.append(
+                        f"warning: {file_path}:{lineno}: ignoring unknown rule ID(s) in "
+                        f"suppression comment: {', '.join(unknown_ids)}"
+                    )
+                if valid_ids:
+                    suppressions.setdefault(lineno, set()).update(valid_ids)
                 continue
         if _SUPPRESSION_ANY_RE.search(comment):
             warnings.append(
@@ -277,32 +296,74 @@ def _is_suppressed(
     rule_id: str,
     start_line: int,
     test_def_line: int,
+    end_line: int | None = None,
 ) -> bool:
-    for line in (start_line, start_line - 1, test_def_line, test_def_line - 1):
-        if rule_id in suppressions.get(line, ()):
-            return True
-    return False
+    span_end = end_line if end_line is not None and end_line >= start_line else start_line
+    candidate_lines = set(range(start_line, span_end + 1))
+    candidate_lines.update((start_line - 1, test_def_line, test_def_line - 1))
+    return any(rule_id in suppressions.get(line, ()) for line in candidate_lines)
 
 
-def _collect_import_aliases(tree: ast.Module) -> tuple[set[str], set[str], set[str]]:
-    """Return local names bound to pytest module, pytest.mark, and pytest.skip/raises/fail."""
+@dataclass(frozen=True, slots=True)
+class _ImportAliases:
+    pytest_names: set[str]
+    mark_names: set[str]
+    pytest_direct_funcs: set[str]
+    unittest_names: set[str]
+    unittest_skip_names: set[str]
+
+
+def _collect_import_aliases(tree: ast.Module) -> _ImportAliases:
+    """Return local names bound to pytest/unittest modules and skip/raises/fail helpers."""
     pytest_names: set[str] = {"pytest"}
     mark_names: set[str] = set()
     pytest_direct_funcs: set[str] = set()
+    unittest_names: set[str] = {"unittest"}
+    unittest_skip_names: set[str] = set()
 
     for node in tree.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "pytest":
-                    pytest_names.add(alias.asname or alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module == "pytest":
-            for alias in node.names:
                 local = alias.asname or alias.name
-                if alias.name == "mark":
-                    mark_names.add(local)
-                elif alias.name in ("skip", "raises", "warns", "deprecated_call", "fail"):
-                    pytest_direct_funcs.add(f"{local}:{alias.name}")
-    return pytest_names, mark_names, pytest_direct_funcs
+                if alias.name == "pytest":
+                    pytest_names.add(local)
+                elif alias.name == "unittest":
+                    unittest_names.add(local)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "pytest":
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    if alias.name == "mark":
+                        mark_names.add(local)
+                    elif alias.name in ("skip", "raises", "warns", "deprecated_call", "fail"):
+                        pytest_direct_funcs.add(f"{local}:{alias.name}")
+            elif node.module == "unittest":
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    if alias.name == "skip":
+                        unittest_skip_names.add(local)
+    return _ImportAliases(
+        pytest_names=pytest_names,
+        mark_names=mark_names,
+        pytest_direct_funcs=pytest_direct_funcs,
+        unittest_names=unittest_names,
+        unittest_skip_names=unittest_skip_names,
+    )
+
+
+def _is_unittest_skip_decorator(
+    decorator: ast.expr,
+    aliases: _ImportAliases,
+) -> bool:
+    call_node = decorator if isinstance(decorator, ast.Call) else None
+    target = call_node.func if call_node is not None else decorator
+    dotted = _dotted_name(target)
+    if dotted is None:
+        return False
+    parts = dotted.split(".")
+    if len(parts) == 2 and parts[0] in aliases.unittest_names and parts[1] == "skip":
+        return True
+    return len(parts) == 1 and parts[0] in aliases.unittest_skip_names
 
 
 def _dotted_name(expr: ast.expr) -> str | None:
@@ -428,31 +489,77 @@ def _is_pure_expr(expr: ast.expr) -> bool:
     return True
 
 
-def _fold_bool_expr(expr: ast.expr) -> bool | None:
-    if isinstance(expr, ast.Constant):
-        if isinstance(expr.value, (bool, int, float, complex, str, bytes, type(None))):
-            return bool(expr.value)
+def _fold_bool_expr(expr: ast.expr, _depth: int = 0) -> bool | None:
+    negate = False
+    current = expr
+    # Iteratively unwind nested `not` operators to avoid RecursionError on deep chains.
+    while isinstance(current, ast.UnaryOp) and isinstance(current.op, ast.Not):
+        negate = not negate
+        current = current.operand
+
+    if _depth >= _MAX_FOLD_DEPTH:
         return None
-    if isinstance(expr, ast.Tuple):
-        return len(expr.elts) > 0
-    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
-        inner = _fold_bool_expr(expr.operand)
-        return (not inner) if inner is not None else None
-    if isinstance(expr, ast.BoolOp):
-        values = [_fold_bool_expr(v) for v in expr.values]
-        if isinstance(expr.op, ast.Or):
+
+    result: bool | None = None
+    if isinstance(current, ast.Constant):
+        if isinstance(current.value, (bool, int, float, complex, str, bytes, type(None))):
+            result = bool(current.value)
+    elif isinstance(current, (ast.Tuple, ast.List, ast.Set)):
+        result = len(current.elts) > 0
+    elif isinstance(current, ast.Dict):
+        result = len(current.keys) > 0
+    elif (
+        isinstance(current, ast.Call)
+        and isinstance(current.func, ast.Name)
+        and current.func.id == "bool"
+        and not current.keywords
+    ):
+        if len(current.args) == 0:
+            result = False
+        elif len(current.args) == 1:
+            result = _fold_bool_expr(current.args[0], _depth + 1)
+    elif isinstance(current, ast.BoolOp):
+        values = [_fold_bool_expr(v, _depth + 1) for v in current.values]
+        if isinstance(current.op, ast.Or):
             if any(v is True for v in values):
-                return True
-            if all(v is False for v in values):
-                return False
-            return None
-        if isinstance(expr.op, ast.And):
+                result = True
+            elif all(v is False for v in values):
+                result = False
+        elif isinstance(current.op, ast.And):
             if any(v is False for v in values):
-                return False
-            if all(v is True for v in values):
-                return True
-            return None
-    return None
+                result = False
+            elif all(v is True for v in values):
+                result = True
+
+    if result is None:
+        return None
+    return (not result) if negate else result
+
+
+def _is_tautological_unittest_call(call: ast.Call) -> tuple[bool, str | None]:
+    if not isinstance(call.func, ast.Attribute):
+        return False, None
+    if not (isinstance(call.func.value, ast.Name) and call.func.value.id == "self"):
+        return False, None
+    attr = call.func.attr
+    if attr in ("assertTrue", "assert_"):
+        arg = call.args[0] if call.args else _extract_kwarg(call, "expr")
+        if arg is not None and _is_tautological_assert(arg)[0]:
+            return True, f"`self.{attr}(...)` assertion always evaluates to True"
+    elif attr == "assertFalse":
+        arg = call.args[0] if call.args else _extract_kwarg(call, "expr")
+        if arg is not None and _fold_bool_expr(arg) is False:
+            return True, "`self.assertFalse(...)` assertion always passes"
+    elif attr in ("assertEqual", "assertEquals", "assertIs") and len(call.args) >= 2:
+        left, right = call.args[0], call.args[1]
+        if (
+            _is_pure_expr(left)
+            and _is_pure_expr(right)
+            and ast.dump(left, include_attributes=False)
+            == ast.dump(right, include_attributes=False)
+        ):
+            return True, f"`self.{attr}(x, x)` self-comparison always passes"
+    return False, None
 
 
 def _is_tautological_assert(test: ast.expr) -> tuple[bool, str | None]:
@@ -759,6 +866,11 @@ def _is_empty_body(stmts: Sequence[ast.stmt]) -> bool:
     for stmt in stmts:
         if isinstance(stmt, ast.Pass):
             continue
+        if isinstance(stmt, ast.Return) and (
+            stmt.value is None
+            or (isinstance(stmt.value, ast.Constant) and stmt.value.value is None)
+        ):
+            continue
         if (
             isinstance(stmt, ast.Expr)
             and isinstance(stmt.value, ast.Constant)
@@ -990,8 +1102,7 @@ def _check_decorator_rules(
     qualname: str,
     lines: Sequence[str],
     fingerprints: Sequence[str],
-    pytest_names: set[str],
-    mark_names: set[str],
+    aliases: _ImportAliases,
     added_lines: set[int] | None,
 ) -> list[Finding]:
     findings: list[Finding] = []
@@ -1002,8 +1113,10 @@ def _check_decorator_rules(
             dec_start <= ln <= dec_end for ln in added_lines
         ):
             continue
-        is_skip, _ = _is_pytest_mark_decorator(dec, "skip", pytest_names, mark_names)
-        if is_skip:
+        is_skip, _ = _is_pytest_mark_decorator(
+            dec, "skip", aliases.pytest_names, aliases.mark_names
+        )
+        if is_skip or _is_unittest_skip_decorator(dec, aliases):
             findings.append(
                 _make_finding(
                     rule_id="TT002",
@@ -1011,13 +1124,38 @@ def _check_decorator_rules(
                     start_line=dec_start,
                     end_line=dec_end,
                     function_name=qualname,
-                    message="Unconditional `@pytest.mark.skip` added without condition.",
+                    message="Unconditional skip decorator added without condition.",
                     lines=lines,
                     fingerprints=fingerprints,
                 )
             )
             continue
-        is_xfail, call_node = _is_pytest_mark_decorator(dec, "xfail", pytest_names, mark_names)
+        is_skipif, skipif_call = _is_pytest_mark_decorator(
+            dec, "skipif", aliases.pytest_names, aliases.mark_names
+        )
+        if is_skipif and skipif_call is not None:
+            cond_expr = (
+                skipif_call.args[0]
+                if skipif_call.args
+                else _extract_kwarg(skipif_call, "condition")
+            )
+            if cond_expr is not None and _fold_bool_expr(cond_expr) is True:
+                findings.append(
+                    _make_finding(
+                        rule_id="TT002",
+                        file_path=file_path,
+                        start_line=dec_start,
+                        end_line=dec_end,
+                        function_name=qualname,
+                        message="Unconditional `@pytest.mark.skipif(True, ...)` always skips.",
+                        lines=lines,
+                        fingerprints=fingerprints,
+                    )
+                )
+                continue
+        is_xfail, call_node = _is_pytest_mark_decorator(
+            dec, "xfail", aliases.pytest_names, aliases.mark_names
+        )
         if is_xfail and not _is_strict_true_xfail(call_node):
             findings.append(
                 _make_finding(
@@ -1050,13 +1188,14 @@ def _analyze_test_span(
     file_path: str,
     lines: Sequence[str],
     fingerprints: Sequence[str],
-    pytest_names: set[str],
-    mark_names: set[str],
-    pytest_direct_funcs: set[str],
+    aliases: _ImportAliases,
     added_lines: set[int] | None,
     *,
     class_is_parametrized: bool = False,
 ) -> list[Finding]:
+    pytest_names = aliases.pytest_names
+    mark_names = aliases.mark_names
+    pytest_direct_funcs = aliases.pytest_direct_funcs
     node = span.node
     findings: list[Finding] = []
 
@@ -1068,8 +1207,7 @@ def _analyze_test_span(
             span.name,
             lines,
             fingerprints,
-            pytest_names,
-            mark_names,
+            aliases,
             added_lines,
         )
     )
@@ -1153,6 +1291,20 @@ def _analyze_test_span(
                     call_asserts.append((ast_node, m_attr))
                 elif _is_unittest_assert_call(ast_node):
                     call_asserts.append((ast_node, "unittest"))
+                    is_ut_taut, ut_reason = _is_tautological_unittest_call(ast_node)
+                    if is_ut_taut and ut_reason is not None:
+                        findings.append(
+                            _make_finding(
+                                rule_id="TT001",
+                                file_path=file_path,
+                                start_line=ast_node.lineno,
+                                end_line=ast_node.end_lineno or ast_node.lineno,
+                                function_name=span.name,
+                                message=f"Tautological assertion in `{span.name}`: {ut_reason}.",
+                                lines=lines,
+                                fingerprints=fingerprints,
+                            )
+                        )
 
     # TT004 (swallowed-exception) & TT008 (assert-inside-except-only).
     tt008_assert_ids: set[int] = set()
@@ -1342,6 +1494,37 @@ def _analyze_test_span(
     return findings
 
 
+def _iter_test_classes(
+    stmts: Sequence[ast.stmt],
+    prefix: str = "",
+) -> Iterator[tuple[ast.ClassDef, str]]:
+    for stmt in stmts:
+        if not isinstance(stmt, ast.ClassDef):
+            continue
+        is_test_cls = stmt.name.startswith("Test") or any(
+            (isinstance(b, ast.Name) and b.id in ("TestCase", "IsolatedAsyncioTestCase"))
+            or (isinstance(b, ast.Attribute) and b.attr in ("TestCase", "IsolatedAsyncioTestCase"))
+            for b in stmt.bases
+        )
+        if not is_test_cls:
+            continue
+        qual = f"{prefix}.{stmt.name}" if prefix else stmt.name
+        yield stmt, qual
+        yield from _iter_test_classes(stmt.body, qual)
+
+
+def _dedupe_findings(findings: Sequence[Finding]) -> list[Finding]:
+    seen: set[tuple[str, str, int, str]] = set()
+    unique: list[Finding] = []
+    for f in findings:
+        key = (f.rule_id, f.file_path, f.start_line, f.function_name)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(f)
+    return unique
+
+
 def analyze_source(
     source: str,
     file_path: str,
@@ -1355,100 +1538,123 @@ def analyze_source(
     except SyntaxError as exc:
         line_info = f":{exc.lineno}" if exc.lineno else ""
         return [], [f"warning: {file_path}{line_info}: skipping file with SyntaxError: {exc.msg}"]
+    except (ValueError, RecursionError) as exc:
+        return [], [f"warning: {file_path}: skipping file ({type(exc).__name__}): {exc}"]
 
     lines = source.splitlines()
     fingerprints = build_line_fingerprints(lines)
     suppressions, sup_warnings = parse_suppressions(source, file_path)
-    pytest_names, mark_names, pytest_direct_funcs = _collect_import_aliases(tree)
+    aliases = _collect_import_aliases(tree)
 
     raw_findings: list[Finding] = []
 
-    # Check class-level @pytest.mark.skip / @pytest.mark.xfail and track class parametrize.
-    parametrized_classes: set[str] = set()
-    for top in tree.body:
-        if isinstance(top, ast.ClassDef) and top.decorator_list:
-            is_test_cls = top.name.startswith("Test") or any(
-                (isinstance(b, ast.Name) and b.id in ("TestCase", "IsolatedAsyncioTestCase"))
-                or (
-                    isinstance(b, ast.Attribute)
-                    and b.attr in ("TestCase", "IsolatedAsyncioTestCase")
-                )
-                for b in top.bases
-            )
-            if is_test_cls:
-                if _has_parametrize_decorator(top.decorator_list, pytest_names, mark_names):
-                    parametrized_classes.add(top.name)
-                for f in _check_decorator_rules(
-                    top.decorator_list,
-                    file_path,
-                    top.name,
-                    lines,
-                    fingerprints,
-                    pytest_names,
-                    mark_names,
-                    added_lines,
+    try:
+        # Check class-level decorators across (possibly nested) test classes.
+        parametrized_classes: set[str] = set()
+        for cls_node, cls_qual in _iter_test_classes(tree.body):
+            parent_qual = cls_qual.rsplit(".", 1)[0] if "." in cls_qual else ""
+            if parent_qual in parametrized_classes or _has_parametrize_decorator(
+                cls_node.decorator_list, aliases.pytest_names, aliases.mark_names
+            ):
+                parametrized_classes.add(cls_qual)
+            if not cls_node.decorator_list:
+                continue
+            for f in _check_decorator_rules(
+                cls_node.decorator_list,
+                file_path,
+                cls_qual,
+                lines,
+                fingerprints,
+                aliases,
+                added_lines,
+            ):
+                if f.rule_id not in ignore_rules and not _is_suppressed(
+                    suppressions, f.rule_id, f.start_line, cls_node.lineno, f.end_line
                 ):
-                    if f.rule_id not in ignore_rules and not _is_suppressed(
-                        suppressions, f.rule_id, f.start_line, top.lineno
-                    ):
-                        raw_findings.append(f)
+                    raw_findings.append(f)
 
-    spans = (
-        map_lines_to_tests(tree, added_lines)
-        if added_lines is not None
-        else collect_test_spans(tree)
-    )
-    for span in spans:
-        cls_name = span.name.split(".", 1)[0] if "." in span.name else ""
-        span_findings = _analyze_test_span(
-            span,
-            file_path,
-            lines,
-            fingerprints,
-            pytest_names,
-            mark_names,
-            pytest_direct_funcs,
-            added_lines,
-            class_is_parametrized=cls_name in parametrized_classes,
+        spans = (
+            map_lines_to_tests(tree, added_lines)
+            if added_lines is not None
+            else collect_test_spans(tree)
         )
-        for f in span_findings:
-            if f.rule_id in ignore_rules:
-                continue
-            if _is_suppressed(suppressions, f.rule_id, f.start_line, span.start_line):
-                continue
-            raw_findings.append(f)
+        for span in spans:
+            cls_qual = span.name.rsplit(".", 1)[0] if "." in span.name else ""
+            span_findings = _analyze_test_span(
+                span,
+                file_path,
+                lines,
+                fingerprints,
+                aliases,
+                added_lines,
+                class_is_parametrized=cls_qual in parametrized_classes,
+            )
+            for f in span_findings:
+                if f.rule_id in ignore_rules:
+                    continue
+                if _is_suppressed(
+                    suppressions, f.rule_id, f.start_line, span.start_line, f.end_line
+                ):
+                    continue
+                raw_findings.append(f)
+    except RecursionError as exc:
+        return [], [
+            *sup_warnings,
+            f"warning: {file_path}: skipping deeply nested file (RecursionError): {exc}",
+        ]
 
-    return sort_findings(raw_findings), sup_warnings
+    return sort_findings(_dedupe_findings(raw_findings)), sup_warnings
 
 
 def discover_python_files(
     target_path: Path,
     root_dir: Path,
     config: TestTheaterConfig,
+    *,
+    extra_excludes: Sequence[str] = (),
+    warnings: list[str] | None = None,
 ) -> list[Path]:
     """Discover Python files under ``target_path`` respecting ``include``/``exclude`` globs."""
+    all_excludes = (*config.exclude, *extra_excludes)
     resolved_target = target_path.resolve()
     if resolved_target.is_file():
         rel = to_posix_relative(resolved_target, root_dir)
-        if config.exclude and _matches_any_glob(rel, config.exclude):
+        if all_excludes and _matches_any_glob(rel, all_excludes):
             return []
         return [resolved_target]
 
+    def _on_walk_error(exc: OSError) -> None:
+        if warnings is not None:
+            warnings.append(f"warning: failed to traverse directory: {exc}")
+
     files: list[Path] = []
-    for candidate in sorted(resolved_target.rglob("*.py")):
-        if any(part in _SKIP_DIRS for part in candidate.parts):
-            continue
-        if not candidate.is_file():
-            continue
-        rel = to_posix_relative(candidate, root_dir)
-        if config.exclude and _matches_any_glob(rel, config.exclude):
-            continue
-        if config.include is not None:
-            if not _matches_any_glob(rel, config.include):
+    for dirpath, dirnames, filenames in os.walk(
+        resolved_target,
+        topdown=True,
+        followlinks=False,
+        onerror=_on_walk_error,
+    ):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for filename in sorted(filenames):
+            if not filename.endswith(".py"):
                 continue
-        elif not _is_default_test_file(rel):
-            continue
-        files.append(candidate)
+            candidate = Path(dirpath) / filename
+            try:
+                if not candidate.is_file():
+                    continue
+            except OSError as exc:
+                if warnings is not None:
+                    warnings.append(f"warning: skipping unreadable path {candidate}: {exc}")
+                continue
+            rel = to_posix_relative(candidate, root_dir)
+            if all_excludes and _matches_any_glob(rel, all_excludes):
+                continue
+            if config.include is not None:
+                if not _matches_any_glob(rel, config.include):
+                    continue
+            elif not _is_default_test_file(rel):
+                continue
+            files.append(candidate)
     return files
 
 
@@ -1459,9 +1665,12 @@ def scan_paths(
     *,
     diff_changes: dict[str, set[int]] | None = None,
     ignore_rules: Iterable[str] = (),
+    extra_excludes: Iterable[str] = (),
 ) -> ScanResult:
     """Scan Python test files (optionally restricted to ``diff_changes``)."""
     effective_ignore = config.ignore | frozenset(r.upper() for r in ignore_rules)
+    extra_exclude_tuple = tuple(extra_excludes)
+    all_excludes = (*config.exclude, *extra_exclude_tuple)
     all_findings: list[Finding] = []
     all_warnings: list[str] = []
     files_scanned = 0
@@ -1473,17 +1682,17 @@ def scan_paths(
             if not rel_posix.endswith(".py"):
                 continue
             full_path = (root_dir / rel_posix).resolve()
-            if not full_path.is_file():
-                continue
             try:
+                if not full_path.is_file():
+                    continue
                 if resolved_target.is_file():
                     if full_path != resolved_target:
                         continue
                 else:
                     full_path.relative_to(resolved_target)
-            except ValueError:
+            except (OSError, ValueError):
                 continue
-            if config.exclude and _matches_any_glob(rel_posix, config.exclude):
+            if all_excludes and _matches_any_glob(rel_posix, all_excludes):
                 continue
             if config.include is not None:
                 if not _matches_any_glob(rel_posix, config.include):
@@ -1492,15 +1701,22 @@ def scan_paths(
                 continue
             candidate_items.append((full_path, rel_posix, lines_set))
     else:
-        discovered = discover_python_files(target_path, root_dir, config)
+        discovered = discover_python_files(
+            target_path,
+            root_dir,
+            config,
+            extra_excludes=extra_exclude_tuple,
+            warnings=all_warnings,
+        )
         candidate_items = [
             (fp, to_posix_relative(fp, root_dir), None) for fp in discovered
         ]
 
     for full_path, rel_posix, added_lines in candidate_items:
         try:
-            source = full_path.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeDecodeError) as exc:
+            with tokenize.open(full_path) as handle:
+                source = handle.read()
+        except (OSError, UnicodeDecodeError, SyntaxError, LookupError) as exc:
             all_warnings.append(f"warning: {rel_posix}: failed to read file: {exc}")
             continue
         files_scanned += 1

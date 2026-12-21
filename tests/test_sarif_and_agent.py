@@ -95,6 +95,9 @@ def test_sanitize_strips_control_zerowidth_bidi_tags_and_caps_200() -> None:
     assert cleaned.endswith("...")
     for forbidden in ("\x00", "\x07", "\x1b", "\x85", "\u200b", "\u202e", "\ufeff", "\U000e0041"):
         assert forbidden not in cleaned
+    # Exact boundary length (200 chars) must NOT be truncated with ellipsis.
+    exact = "a" * MAX_SNIPPET_LENGTH
+    assert sanitize_snippet(exact) == exact
 
 
 def test_agent_reporter_pagination_fields_and_sanitization() -> None:

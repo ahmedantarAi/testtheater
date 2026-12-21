@@ -158,6 +158,15 @@ Scanned with `testtheater 0.1.0` (pure AST scan time, Windows local machine, no 
 
 ---
 
+### Known Static-AST Limitations (v0.1.x)
+
+- **Runtime aliasing:** `val = True; assert val` is not flagged by `TT001` (bare variable truthiness is allowed to avoid false positives on real assertions like `assert result`).
+- **Runtime-empty iterables:** `for item in load_items(): assert item > 0` cannot prove `items` is non-empty statically; only literal empty iterables (`[]`, `()`, `set()`, `{}`, `range(0)`) trigger `TT005`.
+- **Interprocedural helper assertions:** tests delegating all assertions to a helper function may emit Tier-2 `TT101`/`TT104` advisories.
+- **Exception-capture hooks:** broad `try: client.get(...) except Exception: pass` with a post-`try` hook assertion remains flagged by `TT004`; use `# testtheater: ignore[TT004] -- <reason>`.
+
+---
+
 ## License
 
 MIT License — © 2026 Ahmed El Sheikh. See [LICENSE](LICENSE).

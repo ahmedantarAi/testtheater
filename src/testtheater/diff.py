@@ -119,6 +119,22 @@ def is_shallow_repository(repo_root: Path) -> bool:
     return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
 
 
+def _extract_plus_path(raw: str) -> str:
+    """Extract path from a unified diff ``+++ `` header, handling quotes and trailing tab."""
+    if raw.startswith('"'):
+        idx = 1
+        while idx < len(raw):
+            ch = raw[idx]
+            if ch == "\\" and idx + 1 < len(raw):
+                idx += 2
+                continue
+            if ch == '"':
+                return _unquote_git_path(raw[: idx + 1])
+            idx += 1
+        return _unquote_git_path(raw)
+    return raw.split("\t", 1)[0]
+
+
 def parse_unified_diff(diff_text: str) -> dict[str, set[int]]:
     """Parse ``git diff --unified=0`` output into ``{posix_path: {added_line_numbers}}``."""
     changed: dict[str, set[int]] = {}
@@ -129,8 +145,8 @@ def parse_unified_diff(diff_text: str) -> dict[str, set[int]]:
             current_path = None
             continue
         if line.startswith("+++ "):
-            raw_target = _unquote_git_path(line[4:])
-            if raw_target == "/dev/null":
+            raw_target = _extract_plus_path(line[4:])
+            if raw_target == "/dev/null" or not raw_target:
                 current_path = None
             elif raw_target.startswith("b/"):
                 current_path = raw_target[2:].replace("\\", "/")
@@ -144,7 +160,7 @@ def parse_unified_diff(diff_text: str) -> dict[str, set[int]]:
             continue
         new_start = int(match.group(1))
         new_count = int(match.group(2)) if match.group(2) is not None else 1
-        if new_count <= 0:
+        if new_start < 1 or new_count <= 0:
             continue
         changed.setdefault(current_path, set()).update(range(new_start, new_start + new_count))
 
@@ -225,19 +241,26 @@ def _make_test_span(node: TestNode, qualname: str) -> TestSpan:
     )
 
 
+def _collect_class_test_spans(cls: ast.ClassDef, prefix: str, spans: list[TestSpan]) -> None:
+    qual_prefix = f"{prefix}.{cls.name}" if prefix else cls.name
+    for member in cls.body:
+        if isinstance(
+            member, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and member.name.startswith("test_"):
+            spans.append(_make_test_span(member, f"{qual_prefix}.{member.name}"))
+        elif isinstance(member, ast.ClassDef) and _is_test_class(member):
+            _collect_class_test_spans(member, qual_prefix, spans)
+
+
 def collect_test_spans(tree: ast.Module) -> list[TestSpan]:
-    """Collect top-level ``test_*`` functions and methods on test classes."""
+    """Collect top-level ``test_*`` functions and methods on (possibly nested) test classes."""
     spans: list[TestSpan] = []
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if stmt.name.startswith("test_"):
                 spans.append(_make_test_span(stmt, stmt.name))
         elif isinstance(stmt, ast.ClassDef) and _is_test_class(stmt):
-            for member in stmt.body:
-                if isinstance(
-                    member, (ast.FunctionDef, ast.AsyncFunctionDef)
-                ) and member.name.startswith("test_"):
-                    spans.append(_make_test_span(member, f"{stmt.name}.{member.name}"))
+            _collect_class_test_spans(stmt, "", spans)
     return spans
 
 

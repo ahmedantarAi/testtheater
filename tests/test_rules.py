@@ -43,6 +43,15 @@ class TestTier1HardFailRules:
         ids, _ = _rule_ids(f"def test_t():\n    {body}\n")
         assert "TT001" in ids
 
+    def test_tt001_tuple_has_specific_message(self) -> None:
+        findings, _ = analyze_source(
+            'def test_t():\n    assert (cond, "message")\n',
+            "tests/test_sample.py",
+        )
+        assert len(findings) == 1
+        assert findings[0].rule_id == "TT001"
+        assert "truthy non-empty tuple" in findings[0].message
+
     def test_tt001_exempts_impure_self_compare_and_real_asserts(self) -> None:
         code = """
         def test_valid():
@@ -55,6 +64,7 @@ class TestTier1HardFailRules:
 
     def test_tt002_detects_unconditional_skip_and_exempts_conditional(self) -> None:
         code = """
+        import sys
         import pytest
 
         @pytest.mark.skip
@@ -69,7 +79,7 @@ class TestTier1HardFailRules:
             pytest.skip("not now")
             assert 1 == 2
 
-        @pytest.mark.skipif(True, reason="env")
+        @pytest.mark.skipif(sys.platform == "win32", reason="env")
         def test_skipif_ok():
             assert 1 == 2
 
@@ -390,10 +400,13 @@ class TestSuppressionsConfigAndDiff:
 
         def test_blank_reason():  # testtheater: ignore[TT101] --
             run()
+
+        def test_zerowidth_reason():  # testtheater: ignore[TT101] -- \u200b
+            run()
         """
         ids, warnings = _rule_ids(code)
-        assert ids.count("TT101") == 2
-        assert len(warnings) == 2
+        assert ids.count("TT101") == 3
+        assert len(warnings) == 3
 
     def test_suppression_comment_inside_string_does_not_suppress(self) -> None:
         code = '''
@@ -464,6 +477,13 @@ class TestSuppressionsConfigAndDiff:
         ).lstrip("\n")
         parsed = parse_unified_diff(diff_text)
         assert parsed == {"tests/test_one.py": {5, 6, 7, 25}}
+
+        pure_delete = (
+            "diff --git a/tests/del.py b/tests/del.py\n"
+            "+++ b/tests/del.py\n"
+            "@@ -1,2 +5,0 @@\n"
+        )
+        assert parse_unified_diff(pure_delete) == {}
 
         assert validate_diff_spec("origin/main") == "origin/main...HEAD"
         assert validate_diff_spec("origin/main...HEAD") == "origin/main...HEAD"

@@ -37,6 +37,7 @@ _SKIP_TOKEN_TYPES = frozenset(
         tokenize.DEDENT,
         tokenize.NEWLINE,
         tokenize.NL,
+        tokenize.COMMENT,
     }
 )
 
@@ -275,7 +276,7 @@ def normalize_line_for_hash(line: str) -> str:
 def compute_line_hash(line: str) -> str:
     """Compute SHA-256 hex digest for a normalized source line."""
     normalized = normalize_line_for_hash(line)
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()
 
 
 def build_line_fingerprints(lines: Sequence[str]) -> list[str]:

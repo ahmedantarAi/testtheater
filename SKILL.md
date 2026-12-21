@@ -39,7 +39,8 @@ testtheater check tests --format agent
 - Canonical JSON envelope: `testtheater check tests --format json`
 - Streaming JSONL records: `testtheater check tests --format json --jsonl`
 - OASIS SARIF 2.1.0 file: `testtheater check --diff origin/main...HEAD --format sarif --output results.sarif`
-- Promote Tier-2 advisory warnings to CI blockers: `testtheater check --strict`
+- Promote Tier-2 advisory warnings to CI blockers (or override config): `testtheater check --strict` / `testtheater check --no-strict`
+- Ignore specific rule IDs or exclude paths from the CLI: `testtheater check tests --ignore TT101 --exclude "tests/fixtures/**"`
 - Ignore pre-existing findings:
   - Generate: `testtheater baseline tests --output .testtheater-baseline.json`
   - Check: `testtheater check tests --baseline .testtheater-baseline.json`
